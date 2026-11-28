@@ -1,1 +1,1 @@
-require('./driver.cjs');
+require('./fast.cjs').main();

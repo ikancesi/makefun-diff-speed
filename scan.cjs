@@ -9,6 +9,7 @@ const byte = (offset = 0) => [0x2d, 0, offset];
 const store = (offset = 0) => [0x36, 2, offset];
 const storeByte = (offset = 0) => [0x3a, 0, offset];
 const vec = [0xfd, 0, 0, 0];
+const vecAt = offset => [0xfd, 0, 0, offset];
 const splat = [0xfd, 15];
 const vecEqual = [0xfd, 35];
 const vecOr = [0xfd, 80];
@@ -45,6 +46,7 @@ function lit(num) {
 const wordAt = (ptr, index) => [local(ptr), local(index), lit(2), shl, add];
 const readAt = (ptr, index) => [wordAt(ptr, index), load()];
 const when = (...ops) => [0x04, 0x40, ops, 0x0b];
+const whenElse = (yes, no) => [0x04, 0x40, yes, 0x05, no, 0x0b];
 const branch = (depth, condition = false) => [condition ? 0x0d : 0x0c, depth];
 const loop = (...ops) => [0x02, 0x40, 0x03, 0x40, ops, 0x0b, 0x0b];
 const compare = (a, b, op) => [local(a), local(b), op];
@@ -55,15 +57,28 @@ const choose = (test, yes, no) => [yes, no, test, 0x1b];
 
 // The result points past an escaped LF, or is the complemented closing
 // quote position. Every other representation goes through the JSON parser.
+const specialBytes = offset => [
+  local(0), vecAt(offset), tee(4), lit(92), splat, vecEqual,
+  local(4), lit(34), splat, vecEqual, vecOr, mask,
+];
 const lineEnd = [
   loop(
     local(0), local(1), ge, when(lit(0), ret),
-    local(0), lit(16), add, local(1), 0x4c,
-    when(
-      local(0), vec, tee(4), lit(92), splat, vecEqual,
-      local(4), lit(34), splat, vecEqual, vecOr, mask, tee(2), zero,
-      when(local(0), lit(16), add, set(0), branch(2)),
-      local(0), local(2), ctz, add, set(0),
+    local(0), lit(32), add, local(1), 0x4c,
+    whenElse(
+      [
+        specialBytes(0), specialBytes(16), lit(16), shl, or, tee(2), zero,
+        when(local(0), lit(32), add, set(0), branch(2)),
+        local(0), local(2), ctz, add, set(0),
+      ],
+      [
+        local(0), lit(16), add, local(1), 0x4c,
+        when(
+          specialBytes(0), tee(2), zero,
+          when(local(0), lit(16), add, set(0), branch(3)),
+          local(0), local(2), ctz, add, set(0),
+        ),
+      ],
     ),
     local(0), byte(), tee(3), lit(34), eq, when(local(0), lit(-1), xor, ret),
     local(3), lit(92), eq,
@@ -83,6 +98,15 @@ const lineEnd = [
 ];
 
 const sameLine = [
+  loop(
+    local(2), lit(32), lt, branch(1, true),
+    local(0), vec, local(1), vec, vecXor,
+    local(0), vecAt(16), local(1), vecAt(16), vecXor, vecOr, vecAny,
+    when(lit(0), ret),
+    local(0), lit(32), add, set(0), local(1), lit(32), add, set(1),
+    local(2), lit(32), sub, set(2), branch(0),
+  ),
+  local(2), zero, when(lit(1), ret),
   local(2), lit(16), ge,
   when(
     loop(
@@ -144,8 +168,8 @@ const endOfText = [
 const markNew = [
   readAt(OLD_POS, id), tee(source), lit(0), gt,
   when(
-    wordAt(NEW_POS, id),
-    local(count), lit(1), add, lit(-1), readAt(NEW_POS, id), zero, 0x1b, store(),
+    wordAt(NEW_POS, source), lit(4), sub, tee(probe),
+    local(count), lit(1), add, lit(-1), local(probe), load(), zero, 0x1b, store(),
   ),
 ];
 const consume = [
@@ -227,7 +251,6 @@ const scan = [
             wordAt(REPRESENTATIVES, id), local(pos), store(),
             wordAt(LENGTHS, id), local(len), store(),
             wordAt(OLD_POS, id), local(count), lit(1), add, store(),
-            wordAt(NEW_POS, id), lit(0), store(),
           ),
           branch(2),
         ),
@@ -248,6 +271,7 @@ const scan = [
       markNew,
       local(source), lit(0), gt, when(local(source), set(predicted)),
     ),
+    local(FIRST), when(put(NEW_POS, count, lit(0))),
     consume,
     local(quote), when(endOfText),
     branch(0),
@@ -314,7 +338,7 @@ const start = 11, limitA = 12, limitB = 13, x = 14, y = 15, size = 16;
 const lo = 17, hi = 18, mid = 19, value = 20, i = 21, endA = 22, endB = 23;
 const leftMin = 24, sum = 25, rightMax = 26, trimA = 27, trimB = 28, gaps = 29;
 
-const matchFor = index => [local(MATCH), readAt(A, index), lit(2), shl, add, load(), lit(1), sub];
+const matchFor = index => [readAt(MATCH, index), lit(1), sub];
 const trimForward = (ax, by, axEnd, byEnd) => loop(
   compare(ax, axEnd, ge), compare(by, byEnd, ge), or, branch(1, true),
   readAt(A, ax), readAt(B, by), ne, branch(1, true),
@@ -343,11 +367,19 @@ const findGaps = [
   local(limitA), local(start), sub, lit(32), gt,
   local(limitB), local(start), sub, lit(32), gt, and,
   when(
+    // Emit the old positions into a packed list; an ineligible candidate
+    // leaves the cursor in place and is overwritten by the next candidate.
     loop(
       compare(x, limitA, ge), branch(1, true),
-      matchFor(x), tee(y), local(start), lt,
-      compare(y, limitB, ge), or,
-      when(increment(x), branch(1)),
+      put(POTENTIAL, gaps, local(x)),
+      matchFor(x), set(y),
+      local(gaps), compare(y, start, ge), compare(y, limitB, lt), and, add, set(gaps),
+      increment(x), branch(0),
+    ),
+    loop(
+      compare(i, gaps, ge), branch(1, true),
+      readAt(POTENTIAL, i), set(x),
+      matchFor(x), set(y),
       local(size), tee(hi), lit(0), gt,
       when(
         wordAt(TAILS, size), lit(4), sub, load(), local(y), gt,
@@ -369,7 +401,7 @@ const findGaps = [
       put(TAILS, hi, local(y)),
       put(TAIL_X, hi, local(x)),
       compare(hi, size, eq), when(increment(size)),
-      increment(x), branch(0),
+      increment(i), branch(0),
     ),
     local(size), lit(0), gt,
     when(
@@ -415,7 +447,7 @@ const findGaps = [
   ),
 
   local(start), set(x), local(start), set(y),
-  lit(0), set(i),
+  lit(0), set(i), lit(0), set(gaps),
   loop(
     compare(i, size, ge), branch(1, true),
     readAt(TAILS, i), tee(endA), lit(0), ge,
@@ -432,6 +464,140 @@ const findGaps = [
   trimForward(x, y, endA, endB),
   compare(x, endA, ne), compare(y, endB, ne), or, when(saveGap),
   local(gaps),
+];
+
+// Append a change to the packed output, merging contiguous edits so the
+// formatter can emit all deletions before all insertions in a change run.
+const appendChange = [
+  local(1), lit(0), gt,
+  when(
+    local(0), local(1), lit(1), sub, lit(4), shl, add, tee(7),
+    load(), local(7), load(8), add, local(2), eq,
+    local(7), load(4), local(7), load(12), add, local(3), eq, and,
+    when(
+      local(7), local(7), load(8), local(4), add, store(8),
+      local(7), local(7), load(12), local(5), add, store(12),
+      local(1), ret,
+    ),
+  ),
+  compare(1, 6, ge), when(lit(-1), ret),
+  local(0), local(1), lit(4), shl, add, set(7),
+  local(7), local(2), store(),
+  local(7), local(3), store(4),
+  local(7), local(4), store(8),
+  local(7), local(5), store(12),
+  local(1), lit(1), add,
+];
+
+const MAX_DEPTH = 128;
+const traceSize = (MAX_DEPTH + 1) * (MAX_DEPTH + 2) / 2 * 4;
+const moveSize = MAX_DEPTH * 16;
+
+// Myers frontier and recovery for an already trimmed certified gap.
+// Arguments: line IDs A/B, endpoints A/B, changes, count/cap, trace, moves.
+const wa = 0, wb = 1, xLo = 2, xHi = 3, yLo = 4, yHi = 5;
+const changes = 6, written = 7, capacity = 8, trace = 9, moves = 10;
+const nx = 11, ny = 12, depth = 13, column = 14, diagonal = 15, row = 16, prev = 17;
+const atX = 18, atY = 19, deletion = 20, insertion = 21, oldAt = 22, newAt = 23;
+const move = 24, remaining = 25, isDelete = 26, cursor = 27;
+
+const candidates = [
+  local(column), lit(1), shl, local(depth), sub, set(diagonal),
+  lit(-1), set(deletion), lit(-1), set(insertion),
+  local(column), lit(0), gt,
+  when(
+    local(trace), local(prev), local(column), add, lit(2), shl, add, lit(4), sub, load(), set(atX),
+    local(atX), lit(0), ge, compare(atX, nx, lt), and,
+    when(local(atX), lit(1), add, set(deletion)),
+  ),
+  compare(column, depth, lt),
+  when(
+    local(trace), local(prev), local(column), add, lit(2), shl, add, load(), set(atX),
+    local(atX), lit(0), ge,
+    local(atX), local(diagonal), sub, local(ny), 0x4c, and,
+    when(local(atX), set(insertion)),
+  ),
+];
+
+const recover = [
+  local(depth), set(remaining),
+  local(row), set(prev),
+  loop(
+    local(depth), zero, branch(1, true),
+    local(prev), local(depth), sub, set(prev),
+    candidates,
+    compare(deletion, insertion, ge), tee(isDelete),
+    when(
+      local(deletion), lit(1), sub, tee(atX), local(diagonal), sub, lit(1), add, set(atY),
+      decrement(column),
+    ),
+    local(isDelete), zero,
+    when(local(insertion), tee(atX), local(diagonal), sub, lit(1), sub, set(atY)),
+    decrement(depth),
+    local(moves), local(depth), lit(4), shl, add, set(move),
+    local(move), local(xLo), local(atX), add, store(),
+    local(move), local(yLo), local(atY), add, store(4),
+    local(move), local(isDelete), store(8),
+    branch(0),
+  ),
+  loop(
+    compare(depth, remaining, ge), branch(1, true),
+    local(moves), local(depth), lit(4), shl, add, set(move),
+    local(changes), local(written), local(move), load(), local(move), load(4),
+    local(move), load(8), tee(isDelete), local(isDelete), zero, local(capacity),
+    call(7), tee(written), lit(0), lt, when(lit(-1), ret),
+    increment(depth), branch(0),
+  ),
+  local(written), ret,
+];
+
+const solveGap = [
+  local(xHi), local(xLo), sub, tee(nx), zero,
+  local(yHi), local(yLo), sub, tee(ny), zero, or,
+  when(local(changes), local(written), local(xLo), local(yLo), local(nx), local(ny),
+    local(capacity), call(7), ret),
+  local(trace), lit(0), store(),
+  lit(1), set(row), lit(1), set(depth),
+  loop(
+    local(depth), lit(MAX_DEPTH), gt, branch(1, true),
+    lit(0), set(column),
+    loop(
+      compare(column, depth, gt), branch(1, true),
+      candidates,
+      choose(compare(deletion, insertion, ge), local(deletion), local(insertion)), set(atX),
+      local(atX), lit(0), ge,
+      when(
+        local(atX), local(diagonal), sub, set(atY),
+        local(xLo), local(atX), add, set(oldAt), local(yLo), local(atY), add, set(newAt),
+        loop(
+          compare(oldAt, xHi, ge), compare(newAt, yHi, ge), or, branch(1, true),
+          readAt(wa, oldAt), readAt(wb, newAt), ne, branch(1, true),
+          increment(oldAt), increment(newAt), branch(0),
+        ),
+        compare(oldAt, xHi, eq), compare(newAt, yHi, eq), and, when(recover),
+        local(oldAt), local(xLo), sub, set(atX),
+      ),
+      local(row), local(column), add, set(cursor),
+      put(trace, cursor, local(atX)),
+      increment(column), branch(0),
+    ),
+    local(row), set(prev),
+    increment(depth),
+    local(row), local(depth), add, set(row), branch(0),
+  ),
+  lit(-1),
+];
+
+const solveGaps = [
+  loop(
+    compare(8, 3, ge), branch(1, true),
+    local(2), local(8), lit(4), shl, add, set(9),
+    local(0), local(1), local(9), load(), local(9), load(4), local(9), load(8), local(9), load(12),
+    local(4), local(10), local(5), local(6), local(7),
+    call(8), tee(10), lit(0), lt, when(lit(-1), ret),
+    increment(8), branch(0),
+  ),
+  local(10),
 ];
 
 function concat(parts) {
@@ -456,12 +622,13 @@ function createScanner(pages) {
   if (scanner === undefined) {
     const binary = concat([
       [0, 97, 115, 109, 1, 0, 0, 0],
-      section(1, [6, signature(2), signature(3), signature(15), signature(5), signature(10), signature(11)]),
+      section(1, [8, signature(2), signature(3), signature(15), signature(5), signature(10), signature(11),
+        signature(7), signature(8)]),
       section(2, [1, str('env'), str('memory'), 2, 0, 1]),
-      section(3, [7, 0, 1, 0, 2, 3, 4, 5]),
-      section(7, [3, str('scan'), 0, 3, str('emitHunk'), 0, 5, str('findGaps'), 0, 6]),
+      section(3, [10, 0, 1, 0, 2, 3, 4, 5, 6, 5, 7]),
+      section(7, [4, str('scan'), 0, 3, str('emitHunk'), 0, 5, str('findGaps'), 0, 6, str('solveGaps'), 0, 9]),
       section(10, [
-        7,
+        10,
         functionBody([[2, i32], [1, 0x7b]], lineEnd),
         functionBody([], sameLine),
         functionBody([[2, i32]], fingerprint),
@@ -469,13 +636,16 @@ function createScanner(pages) {
         functionBody([[2, i32]], emitLine),
         functionBody([[3, i32]], emitHunk),
         functionBody([[19, i32]], findGaps),
+        functionBody([[1, i32]], appendChange),
+        functionBody([[17, i32]], solveGap),
+        functionBody([[3, i32]], solveGaps),
       ]),
     ]);
     scanner = new WebAssembly.Module(Uint8Array.from(binary));
   }
   const memory = new WebAssembly.Memory({ initial: pages });
   const instance = new WebAssembly.Instance(scanner, { env: { memory } });
-  return { memory, scan: instance.exports.scan, emitHunk: instance.exports.emitHunk, findGaps: instance.exports.findGaps };
+  return { memory, ...instance.exports };
 }
 
-module.exports = { createScanner };
+module.exports = { createScanner, traceSize, moveSize };

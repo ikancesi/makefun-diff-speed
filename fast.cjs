@@ -1,6 +1,5 @@
 const { openSync, fstatSync, readSync, closeSync, writeFileSync } = require('node:fs');
-const { createScanner } = require('./scan.cjs');
-const { changesFromGaps, patchPlan } = require('./engine.cjs');
+const { createScanner, traceSize, moveSize } = require('./scan.cjs');
 
 const MAX_LINES = 53000;
 const TABLE_BYTES = 65536 * 4;
@@ -16,7 +15,10 @@ const REPRESENTATIVES = NEW_POS + ARRAY_BYTES;
 const LENGTHS = REPRESENTATIVES + ARRAY_BYTES;
 const TABLE = LENGTHS + ARRAY_BYTES;
 const POTENTIAL = TABLE + TABLE_BYTES;
-const RAW = POTENTIAL + ARRAY_BYTES + 4;
+const CHANGES = POTENTIAL;
+const TRACE = POTENTIAL + ARRAY_BYTES + 4;
+const MOVES = TRACE + traceSize;
+const RAW = MOVES + moveSize;
 
 function whitespace(data, p) {
   while (data[p] === 32 || data[p] === 10 || data[p] === 13 || data[p] === 9) p++;
@@ -37,32 +39,34 @@ function quotedEnd(data, p, limit) {
   return -1;
 }
 
-function emitPatch(data, emitHunk, changeTable, out, aOffsets, bOffsets, n, m, oldBare, newBare, changes) {
-  if (changes.length * 4 > changeTable.length) return -1;
-  for (let i = 0; i < changes.length; i++) {
-    const c = changes[i];
-    const at = i * 4;
-    changeTable[at] = c.x;
-    changeTable[at + 1] = c.y;
-    changeTable[at + 2] = c.del;
-    changeTable[at + 3] = c.ins;
+function emitPatch(data, emitHunk, changes, count, out, aOffsets, bOffsets, n, m, oldBare, newBare) {
+  let deleted = 0, inserted = 0, previousEnd = -7;
+  const groups = [];
+  for (let i = 0; i < count; i++) {
+    const row = i * 4;
+    const x = changes[row], dels = changes[row + 2], ins = changes[row + 3];
+    deleted += dels;
+    inserted += ins;
+    if (x - previousEnd > 6) groups.push(i);
+    previousEnd = x + dels;
   }
-  const { firstLine, groups } = patchPlan(n, m, changes);
+  const firstLine = `makefun-diff/1 old=${n} new=${m} hunks=${groups.length} deleted=${deleted} inserted=${inserted}\\n`;
+  groups.push(count);
   if (data.length - out < firstLine.length + 2) return -1;
   data[out++] = 34;
-  out += data.write(firstLine.replace('\n', '\\n'), out, 'ascii');
+  out += data.write(firstLine, out, 'ascii');
 
   for (let h = 0; h + 1 < groups.length; h++) {
-    const first = changes[groups[h]], last = changes[groups[h + 1] - 1];
-    const before = Math.min(3, first.x);
-    const after = Math.min(3, n - last.x - last.del);
-    const x0 = first.x - before, y0 = first.y - before;
-    const x1 = last.x + last.del + after, y1 = last.y + last.ins + after;
+    const first = groups[h] * 4, last = (groups[h + 1] - 1) * 4;
+    const before = Math.min(3, changes[first]);
+    const after = Math.min(3, n - changes[last] - changes[last + 2]);
+    const x0 = changes[first] - before, y0 = changes[first + 1] - before;
+    const x1 = changes[last] + changes[last + 2] + after, y1 = changes[last + 1] + changes[last + 3] + after;
     const capacity = aOffsets[x1] - aOffsets[x0] + bOffsets[y1] - bOffsets[y0]
       + (x1 - x0 + y1 - y0) + 96;
     if (data.length - out < capacity) return -1;
     out += data.write(`@ ${x0 + 1} ${x1 - x0} ${y0 + 1} ${y1 - y0}\\n`, out, 'ascii');
-    out = emitHunk(out, x0, x1, groups[h], groups[h + 1], TABLE, OLD_OFFSETS, NEW_OFFSETS, oldBare, newBare);
+    out = emitHunk(out, x0, x1, groups[h], groups[h + 1], CHANGES, OLD_OFFSETS, NEW_OFFSETS, oldBare, newBare);
   }
   data[out++] = 34;
   return out;
@@ -72,7 +76,7 @@ function emitPatch(data, emitHunk, changeTable, out, aOffsets, bOffsets, n, m, o
 // handled by the same exact solver through the standard parser.
 function solveFile(inputPath, outputPath) {
   const fd = openSync(inputPath, 'r');
-  let data, scan, emitHunk, findGaps, end, output;
+  let data, scan, emitHunk, findGaps, solveGaps, end, output;
   try {
     const size = fstatSync(fd).size;
     if (size > 24 * 1024 * 1024) return false;
@@ -83,6 +87,7 @@ function solveFile(inputPath, outputPath) {
     scan = scanner.scan;
     emitHunk = scanner.emitHunk;
     findGaps = scanner.findGaps;
+    solveGaps = scanner.solveGaps;
     data = Buffer.from(scanner.memory.buffer);
     let read = 0;
     while (read < size) {
@@ -100,7 +105,9 @@ function solveFile(inputPath, outputPath) {
   const oldIDs = new Int32Array(data.buffer, OLD_IDS, MAX_LINES);
   const newIDs = new Int32Array(data.buffer, NEW_IDS, MAX_LINES);
   // A case has no further dictionary lookups after interning.
-  const changeTable = new Int32Array(data.buffer, TABLE, TABLE_BYTES / 4);
+  const gapTable = new Int32Array(data.buffer, TABLE, TABLE_BYTES / 4);
+  const changeTable = new Int32Array(data.buffer, CHANGES, (ARRAY_BYTES + 4) / 4);
+  const maxChanges = changeTable.length >>> 2;
   let p = whitespace(data, RAW);
   if (data[p++] !== 91) return false;
   p = whitespace(data, p);
@@ -123,11 +130,24 @@ function solveFile(inputPath, outputPath) {
     if (m < 0 || !keyAt(data, meta[0], '}}')) return false;
     p = meta[0] + 2;
 
-    const count = findGaps(OLD_IDS, NEW_IDS, n, m, NEW_POS, REPRESENTATIVES, LENGTHS, OLD_POS,
+    const gapCount = findGaps(OLD_IDS, NEW_IDS, n, m, NEW_POS, REPRESENTATIVES, LENGTHS, OLD_POS,
       POTENTIAL, TABLE, TABLE_BYTES / 16);
-    if (count < 0) return false;
-    const changes = changesFromGaps(oldIDs, newIDs, changeTable, count);
-    output = emitPatch(data, emitHunk, changeTable, output, oldOffsets, newOffsets, n, m, oldBare, meta[1], changes);
+    if (gapCount < 0) return false;
+    let changeCount = solveGaps(OLD_IDS, NEW_IDS, TABLE, gapCount, CHANGES, maxChanges, TRACE, MOVES);
+    if (changeCount < 0) {
+      const { changesFromGaps } = require('./engine.cjs');
+      const changes = changesFromGaps(oldIDs, newIDs, gapTable, gapCount);
+      changeCount = changes.length;
+      if (changeCount > maxChanges) return false;
+      for (let i = 0; i < changeCount; i++) {
+        const row = i * 4, c = changes[i];
+        changeTable[row] = c.x;
+        changeTable[row + 1] = c.y;
+        changeTable[row + 2] = c.del;
+        changeTable[row + 3] = c.ins;
+      }
+    }
+    output = emitPatch(data, emitHunk, changeTable, changeCount, output, oldOffsets, newOffsets, n, m, oldBare, meta[1]);
     if (output < 0 || output === data.length) return false;
 
     p = whitespace(data, p);
@@ -143,4 +163,17 @@ function solveFile(inputPath, outputPath) {
   return true;
 }
 
-module.exports = { solveFile };
+function main() {
+  const { setFlagsFromString } = require('node:v8');
+  setFlagsFromString('--no-wasm-tier-up --no-wasm-dynamic-tiering --wasm-lazy-compilation');
+  const input = `${process.env.MAKEFUN_INPUT_DIR ?? '/input'}/cases.json`;
+  const output = `${process.env.MAKEFUN_OUTPUT_DIR ?? '/output'}/answers.json`;
+  if (!solveFile(input, output)) {
+    const { readFileSync } = require('node:fs');
+    const { run } = require('./engine.cjs');
+    const cases = JSON.parse(readFileSync(input, 'utf8'));
+    writeFileSync(output, JSON.stringify(cases.map(({ input }) => run(input))));
+  }
+}
+
+module.exports = { main, solveFile };

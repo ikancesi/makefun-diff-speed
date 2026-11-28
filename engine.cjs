@@ -143,6 +143,14 @@ function search(a, b, x0, x1, y0, y1, changes, scratch) {
     }
     return;
   }
+  if (n + m > 128) {
+    let y = y0;
+    while (y < y1 && b[y] === 0) y++;
+    if (y === y1) {
+      addChange(changes, x0, y0, n, m);
+      return;
+    }
+  }
 
   // One frontier row per edit depth. An entry is the number of old lines
   // consumed after the diagonal's greedy snake, or -1 for an unreachable path.

@@ -4,7 +4,7 @@
 [![rank](https://make.fun/badge/diff-speed-01-run-20261126/ikancesi/makefun-diff-speed/rank.svg)](https://make.fun/bounty/diff-speed-01-run-20261126/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=diff-speed-01-run-20261126)
 [![reward](https://make.fun/badge/diff-speed-01-run-20261126/ikancesi/makefun-diff-speed/reward.svg)](https://make.fun/bounty/diff-speed-01-run-20261126?utm_source=github&utm_medium=readme&utm_campaign=diff-speed-01-run-20261126)
 
-An exact drop-in for makefun-diff 1.0.0. It uses SIMD to scan and intern the JSON text directly, then certifies mandatory unique-line matches to split the Myers search into smaller exact searches.
+An exact drop-in for makefun-diff 1.0.0. It scans JSON with WebAssembly SIMD128, compacts the candidates for a longest increasing subsequence, and uses certified anchors to split the greedy Myers search. The file driver runs most gaps directly in WebAssembly and uses the same exact tie-breaking in its JavaScript fallback.
 
 ## Run it
 
