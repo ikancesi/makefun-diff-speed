@@ -16,4 +16,13 @@ MAKEFUN_INPUT_DIR=/path/to/input MAKEFUN_OUTPUT_DIR=/path/to/output node main.ts
 
 The harness uses `/input` and `/output` by default. The `run({ old, new })` export from `solve.js` also accepts a pair of strings directly.
 
+## Reproduce the WebAssembly module
+
+`scan-source.cjs` assembles the readable instruction definitions. The following commands generate the optimized bytes embedded in `scan.cjs`. Running the entry requires only Node.
+
+```sh
+node -e "require('node:fs').writeFileSync('scanner.raw.wasm', require('./scan-source.cjs').assembleScanner())"
+npx --yes --package=binaryen@132.0.0 wasm-opt scanner.raw.wasm -O4 --enable-simd --enable-bulk-memory --strip-debug -o scanner.opt.wasm
+```
+
 Built for a coding bounty on [make.fun](https://make.fun/).
