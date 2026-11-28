@@ -4,14 +4,15 @@ const { createScanner, traceSize, moveSize } = require('./scan.cjs');
 const MAX_LINES = 53000;
 const TABLE_BYTES = 65536 * 4;
 const ARRAY_BYTES = (MAX_LINES + 1) * 4;
+const ID_BYTES = MAX_LINES * 2;
 const META = 0;
 const OLD_OFFSETS = META + 8;
 const NEW_OFFSETS = OLD_OFFSETS + ARRAY_BYTES;
 const OLD_IDS = NEW_OFFSETS + ARRAY_BYTES;
-const NEW_IDS = OLD_IDS + ARRAY_BYTES;
-const OLD_POS = NEW_IDS + ARRAY_BYTES;
+const NEW_IDS = OLD_IDS + ID_BYTES;
+const OLD_POS = NEW_IDS + ID_BYTES;
 const NEW_POS = OLD_POS + ARRAY_BYTES;
-const REPRESENTATIVES = NEW_POS + ARRAY_BYTES;
+const REPRESENTATIVES = NEW_POS + ID_BYTES;
 const LENGTHS = REPRESENTATIVES + ARRAY_BYTES;
 const TABLE = LENGTHS + ARRAY_BYTES;
 const POTENTIAL = TABLE + TABLE_BYTES;
@@ -39,44 +40,11 @@ function quotedEnd(data, p, limit) {
   return -1;
 }
 
-function emitPatch(data, emitHunk, changes, count, out, aOffsets, bOffsets, n, m, oldBare, newBare) {
-  let deleted = 0, inserted = 0, previousEnd = -7;
-  const groups = [];
-  for (let i = 0; i < count; i++) {
-    const row = i * 4;
-    const x = changes[row], dels = changes[row + 2], ins = changes[row + 3];
-    deleted += dels;
-    inserted += ins;
-    if (x - previousEnd > 6) groups.push(i);
-    previousEnd = x + dels;
-  }
-  const firstLine = `makefun-diff/1 old=${n} new=${m} hunks=${groups.length} deleted=${deleted} inserted=${inserted}\\n`;
-  groups.push(count);
-  if (data.length - out < firstLine.length + 2) return -1;
-  data[out++] = 34;
-  out += data.write(firstLine, out, 'ascii');
-
-  for (let h = 0; h + 1 < groups.length; h++) {
-    const first = groups[h] * 4, last = (groups[h + 1] - 1) * 4;
-    const before = Math.min(3, changes[first]);
-    const after = Math.min(3, n - changes[last] - changes[last + 2]);
-    const x0 = changes[first] - before, y0 = changes[first + 1] - before;
-    const x1 = changes[last] + changes[last + 2] + after, y1 = changes[last + 1] + changes[last + 3] + after;
-    const capacity = aOffsets[x1] - aOffsets[x0] + bOffsets[y1] - bOffsets[y0]
-      + (x1 - x0 + y1 - y0) + 96;
-    if (data.length - out < capacity) return -1;
-    out += data.write(`@ ${x0 + 1} ${x1 - x0} ${y0 + 1} ${y1 - y0}\\n`, out, 'ascii');
-    out = emitHunk(out, x0, x1, groups[h], groups[h + 1], CHANGES, OLD_OFFSETS, NEW_OFFSETS, oldBare, newBare);
-  }
-  data[out++] = 34;
-  return out;
-}
-
 // Fast path for the kit's regular JSON layout. Unusual but valid JSON is
 // handled by the same exact solver through the standard parser.
 function solveFile(inputPath, outputPath) {
   const fd = openSync(inputPath, 'r');
-  let data, scan, emitHunk, findGaps, solveGaps, end, output;
+  let data, scan, findGaps, solveGaps, patch, end, output;
   try {
     const size = fstatSync(fd).size;
     if (size > 24 * 1024 * 1024) return false;
@@ -85,7 +53,7 @@ function solveFile(inputPath, outputPath) {
     const capacity = Math.max(4096, size >>> 1);
     const scanner = createScanner(Math.ceil((output + capacity) / 65536));
     scan = scanner.scan;
-    emitHunk = scanner.emitHunk;
+    patch = scanner.patch;
     findGaps = scanner.findGaps;
     solveGaps = scanner.solveGaps;
     data = Buffer.from(scanner.memory.buffer);
@@ -100,10 +68,8 @@ function solveFile(inputPath, outputPath) {
   }
 
   const meta = new Int32Array(data.buffer, META, 2);
-  const oldOffsets = new Int32Array(data.buffer, OLD_OFFSETS, MAX_LINES + 1);
-  const newOffsets = new Int32Array(data.buffer, NEW_OFFSETS, MAX_LINES + 1);
-  const oldIDs = new Int32Array(data.buffer, OLD_IDS, MAX_LINES);
-  const newIDs = new Int32Array(data.buffer, NEW_IDS, MAX_LINES);
+  const oldIDs = new Uint16Array(data.buffer, OLD_IDS, MAX_LINES);
+  const newIDs = new Uint16Array(data.buffer, NEW_IDS, MAX_LINES);
   // A case has no further dictionary lookups after interning.
   const gapTable = new Int32Array(data.buffer, TABLE, TABLE_BYTES / 4);
   const changeTable = new Int32Array(data.buffer, CHANGES, (ARRAY_BYTES + 4) / 4);
@@ -147,7 +113,7 @@ function solveFile(inputPath, outputPath) {
         changeTable[row + 3] = c.ins;
       }
     }
-    output = emitPatch(data, emitHunk, changeTable, changeCount, output, oldOffsets, newOffsets, n, m, oldBare, meta[1]);
+    output = patch(output, data.length, n, m, OLD_OFFSETS, NEW_OFFSETS, CHANGES, changeCount, oldBare, meta[1]);
     if (output < 0 || output === data.length) return false;
 
     p = whitespace(data, p);

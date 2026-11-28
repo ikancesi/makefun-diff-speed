@@ -6,8 +6,10 @@ const tee = n => [0x22, n];
 const call = n => [0x10, n];
 const load = (offset = 0) => [0x28, 2, offset];
 const byte = (offset = 0) => [0x2d, 0, offset];
+const half = (offset = 0) => [0x2f, 1, offset];
 const store = (offset = 0) => [0x36, 2, offset];
 const storeByte = (offset = 0) => [0x3a, 0, offset];
+const storeHalf = (offset = 0) => [0x3b, 1, offset];
 const vec = [0xfd, 0, 0, 0];
 const vecAt = offset => [0xfd, 0, 0, offset];
 const splat = [0xfd, 15];
@@ -19,6 +21,7 @@ const mask = [0xfd, 100];
 const eq = 0x46, ne = 0x47, lt = 0x48, ge = 0x4e, gt = 0x4a, zero = 0x45;
 const add = 0x6a, sub = 0x6b, mul = 0x6c, and = 0x71, or = 0x72, xor = 0x73;
 const shl = 0x74, shr = 0x76, rotr = 0x78, ctz = 0x68, ret = 0x0f;
+const div = 0x6e, rem = 0x70;
 
 function leb(num) {
   const bytes = [];
@@ -45,6 +48,9 @@ function lit(num) {
 
 const wordAt = (ptr, index) => [local(ptr), local(index), lit(2), shl, add];
 const readAt = (ptr, index) => [wordAt(ptr, index), load()];
+const idAt = (ptr, index) => [local(ptr), local(index), lit(1), shl, add];
+const readID = (ptr, index) => [idAt(ptr, index), half()];
+const putID = (ptr, index, value) => [idAt(ptr, index), value, storeHalf()];
 const when = (...ops) => [0x04, 0x40, ops, 0x0b];
 const whenElse = (yes, no) => [0x04, 0x40, yes, 0x05, no, 0x0b];
 const branch = (depth, condition = false) => [condition ? 0x0d : 0x0c, depth];
@@ -159,7 +165,7 @@ const REPRESENTATIVES = 6, LENGTHS = 7, OLD_POS = 8, NEW_POS = 9, META = 10;
 const OLD_OFFSETS = 11, OLD_IDS = 12, OLD_COUNT = 13, FIRST = 14;
 const pos = 15, count = 16, next = 17, len = 18, id = 19, hash = 20, lastID = 21;
 const quote = 22, predicted = 23, source = 24, probe = 25, bare = 26;
-const blockEnd = 27, delta = 28, past = 29;
+const blockEnd = 27, delta = 28, past = 29, tag = 30, entry = 31;
 const endOfText = [
   local(META), local(quote), lit(1), add, store(),
   local(META), local(bare), store(4),
@@ -168,13 +174,13 @@ const endOfText = [
 const markNew = [
   readAt(OLD_POS, id), tee(source), lit(0), gt,
   when(
-    wordAt(NEW_POS, source), lit(4), sub, tee(probe),
-    local(count), lit(1), add, lit(-1), local(probe), load(), zero, 0x1b, store(),
+    idAt(NEW_POS, source), lit(2), sub, tee(probe),
+    local(count), lit(1), add, lit(-1), local(probe), half(), zero, 0x1b, storeHalf(),
   ),
 ];
 const consume = [
   local(count), local(LIMIT), ge, when(lit(-1), ret),
-  put(IDS, count, local(id)),
+  putID(IDS, count, local(id)),
   increment(count),
   put(OFFSETS, count, local(next)),
   local(next), set(pos),
@@ -198,7 +204,7 @@ const tryPrediction = [
         local(pos), local(source), sub, set(delta),
         loop(
           local(past), local(blockEnd), gt, branch(1, true),
-          readAt(OLD_IDS, predicted), set(id),
+          readID(OLD_IDS, predicted), set(id),
           markNew,
           local(past), local(delta), add, set(next),
           consume,
@@ -213,7 +219,7 @@ const tryPrediction = [
     when(
       local(pos), local(source), local(len), call(1),
       when(
-        readAt(OLD_IDS, predicted), set(id),
+        readID(OLD_IDS, predicted), set(id),
         markNew,
         consume,
         increment(predicted),
@@ -240,21 +246,23 @@ const scan = [
     local(next), local(pos), sub, set(len),
     local(count), local(LIMIT), ge, when(lit(-1), ret),
     [
-      local(pos), local(len), call(2), lit(65535), and, set(hash),
+      local(pos), local(len), call(2), tee(hash), lit(-65536), and, set(tag),
+      local(hash), lit(65535), and, set(hash),
       loop(
-        wordAt(TABLE, hash), tee(probe), load(), tee(id), zero,
+        wordAt(TABLE, hash), tee(probe), load(), tee(entry), lit(65535), and, tee(id), zero,
         when(
           local(FIRST),
           when(
             local(lastID), lit(1), add, tee(lastID), set(id),
-            local(probe), local(id), store(),
+            local(probe), local(id), local(tag), or, store(),
             wordAt(REPRESENTATIVES, id), local(pos), store(),
             wordAt(LENGTHS, id), local(len), store(),
             wordAt(OLD_POS, id), local(count), lit(1), add, store(),
           ),
           branch(2),
         ),
-        readAt(LENGTHS, id), local(len), eq,
+        local(entry), lit(-65536), and, local(tag), eq,
+        readAt(LENGTHS, id), local(len), eq, and,
         when(
           local(pos), readAt(REPRESENTATIVES, id), local(len), call(1),
           when(
@@ -271,7 +279,7 @@ const scan = [
       markNew,
       local(source), lit(0), gt, when(local(source), set(predicted)),
     ),
-    local(FIRST), when(put(NEW_POS, count, lit(0))),
+    local(FIRST), when(putID(NEW_POS, count, lit(0))),
     consume,
     local(quote), when(endOfText),
     branch(0),
@@ -338,15 +346,15 @@ const start = 11, limitA = 12, limitB = 13, x = 14, y = 15, size = 16;
 const lo = 17, hi = 18, mid = 19, value = 20, i = 21, endA = 22, endB = 23;
 const leftMin = 24, sum = 25, rightMax = 26, trimA = 27, trimB = 28, gaps = 29;
 
-const matchFor = index => [readAt(MATCH, index), lit(1), sub];
+const matchFor = index => [readID(MATCH, index), lit(1), sub];
 const trimForward = (ax, by, axEnd, byEnd) => loop(
   compare(ax, axEnd, ge), compare(by, byEnd, ge), or, branch(1, true),
-  readAt(A, ax), readAt(B, by), ne, branch(1, true),
+  readID(A, ax), readID(B, by), ne, branch(1, true),
   increment(ax), increment(by), branch(0),
 );
 const trimBackward = (ax, by, axStart, byStart) => loop(
   compare(ax, axStart, 0x4c), compare(by, byStart, 0x4c), or, branch(1, true),
-  wordAt(A, ax), lit(4), sub, load(), wordAt(B, by), lit(4), sub, load(), ne, branch(1, true),
+  idAt(A, ax), lit(2), sub, half(), idAt(B, by), lit(2), sub, half(), ne, branch(1, true),
   decrement(ax), decrement(by), branch(0),
 );
 const saveGap = [
@@ -571,7 +579,7 @@ const solveGap = [
         local(xLo), local(atX), add, set(oldAt), local(yLo), local(atY), add, set(newAt),
         loop(
           compare(oldAt, xHi, ge), compare(newAt, yHi, ge), or, branch(1, true),
-          readAt(wa, oldAt), readAt(wb, newAt), ne, branch(1, true),
+          readID(wa, oldAt), readID(wb, newAt), ne, branch(1, true),
           increment(oldAt), increment(newAt), branch(0),
         ),
         compare(oldAt, xHi, eq), compare(newAt, yHi, eq), and, when(recover),
@@ -600,6 +608,95 @@ const solveGaps = [
   local(10),
 ];
 
+const writeUint = [
+  lit(1), set(2),
+  loop(
+    local(1), local(2), div, lit(10), lt, branch(1, true),
+    local(2), lit(10), mul, set(2), branch(0),
+  ),
+  loop(
+    local(0), local(1), local(2), div, lit(10), rem, lit(48), add, storeByte(),
+    increment(0),
+    local(2), lit(10), div, tee(2), zero, branch(1, true),
+    branch(0),
+  ),
+  local(0),
+];
+
+function writeText(destination, value) {
+  const ops = [];
+  let i = 0;
+  for (; i + 4 <= value.length; i += 4) {
+    const word = value.charCodeAt(i) | value.charCodeAt(i + 1) << 8
+      | value.charCodeAt(i + 2) << 16 | value.charCodeAt(i + 3) << 24;
+    ops.push(local(destination), lit(word), store(i));
+  }
+  for (; i < value.length; i++) ops.push(local(destination), lit(value.charCodeAt(i)), storeByte(i));
+  ops.push(local(destination), lit(value.length), add, set(destination));
+  return ops;
+}
+
+// Serialize directly to JSON since the file scanner preserves the raw escapes.
+const output = 0, bound = 1, oCount = 2, nCount = 3, oLines = 4, nLines = 5;
+const records = 6, recordCount = 7, oBare = 8, nBare = 9;
+const rowIndex = 10, first = 11, last = 12, hunkCount = 13, deletes = 14, inserts = 15;
+const lastEnd = 16, cell = 17, o = 18, n = 19, oBegin = 20, oEnd = 21, nBegin = 22, nEnd = 23;
+const before = 24, after = 25, extra = 26;
+const changeAt = index => [local(records), local(index), lit(4), shl, add];
+const writeNumber = value => [local(output), value, call(10), set(output)];
+const patch = [
+  local(bound), local(output), sub, lit(128), lt, when(lit(-1), ret),
+  lit(-7), set(lastEnd),
+  loop(
+    compare(rowIndex, recordCount, ge), branch(1, true),
+    changeAt(rowIndex), tee(cell), load(), tee(o), local(lastEnd), sub, lit(6), gt,
+    when(increment(hunkCount)),
+    local(o), local(cell), load(8), tee(extra), add, set(lastEnd),
+    local(deletes), local(extra), add, set(deletes),
+    local(inserts), local(cell), load(12), add, set(inserts),
+    increment(rowIndex), branch(0),
+  ),
+  writeText(output, '"makefun-diff/1 old='), writeNumber(local(oCount)),
+  writeText(output, ' new='), writeNumber(local(nCount)),
+  writeText(output, ' hunks='), writeNumber(local(hunkCount)),
+  writeText(output, ' deleted='), writeNumber(local(deletes)),
+  writeText(output, ' inserted='), writeNumber(local(inserts)), writeText(output, '\\n'),
+  loop(
+    compare(first, recordCount, ge), branch(1, true),
+    local(first), set(last),
+    changeAt(last), tee(cell), load(), tee(o), local(cell), load(8), add, set(lastEnd),
+    choose([local(o), lit(3), lt], local(o), lit(3)), set(before),
+    local(o), local(before), sub, set(oBegin),
+    local(cell), load(4), local(before), sub, set(nBegin),
+    loop(
+      local(last), lit(1), add, tee(rowIndex), local(recordCount), ge, branch(1, true),
+      changeAt(rowIndex), tee(extra), load(), tee(o), local(lastEnd), sub, lit(6), gt, branch(1, true),
+      local(o), local(extra), load(8), add, set(lastEnd),
+      local(extra), set(cell),
+      local(rowIndex), set(last), branch(0),
+    ),
+    local(oCount), local(lastEnd), sub, set(extra),
+    choose([local(extra), lit(3), lt], local(extra), lit(3)), set(after),
+    local(lastEnd), local(after), add, set(oEnd),
+    local(cell), load(4), local(cell), load(12), add, local(after), add, set(nEnd),
+    readAt(oLines, oEnd), readAt(oLines, oBegin), sub,
+    readAt(nLines, nEnd), readAt(nLines, nBegin), sub, add,
+    local(oEnd), local(oBegin), sub, add, local(nEnd), local(nBegin), sub, add, lit(96), add,
+    local(bound), local(output), sub, gt, when(lit(-1), ret),
+    writeText(output, '@ '), writeNumber([local(oBegin), lit(1), add]),
+    writeText(output, ' '), writeNumber([local(oEnd), local(oBegin), sub]),
+    writeText(output, ' '), writeNumber([local(nBegin), lit(1), add]),
+    writeText(output, ' '), writeNumber([local(nEnd), local(nBegin), sub]),
+    writeText(output, '\\n'),
+    local(output), local(oBegin), local(oEnd),
+    local(first), local(rowIndex), local(records), local(oLines), local(nLines), local(oBare), local(nBare),
+    call(5), set(output),
+    local(rowIndex), set(first), branch(0),
+  ),
+  writeText(output, '"'),
+  local(output),
+];
+
 function concat(parts) {
   return parts.flat(Infinity);
 }
@@ -625,20 +722,22 @@ function createScanner(pages) {
       section(1, [8, signature(2), signature(3), signature(15), signature(5), signature(10), signature(11),
         signature(7), signature(8)]),
       section(2, [1, str('env'), str('memory'), 2, 0, 1]),
-      section(3, [10, 0, 1, 0, 2, 3, 4, 5, 6, 5, 7]),
-      section(7, [4, str('scan'), 0, 3, str('emitHunk'), 0, 5, str('findGaps'), 0, 6, str('solveGaps'), 0, 9]),
+      section(3, [12, 0, 1, 0, 2, 3, 4, 5, 6, 5, 7, 0, 4]),
+      section(7, [4, str('scan'), 0, 3, str('findGaps'), 0, 6, str('solveGaps'), 0, 9, str('patch'), 0, 11]),
       section(10, [
-        10,
+        12,
         functionBody([[2, i32], [1, 0x7b]], lineEnd),
         functionBody([], sameLine),
         functionBody([[2, i32]], fingerprint),
-        functionBody([[15, i32]], scan),
+        functionBody([[17, i32]], scan),
         functionBody([[2, i32]], emitLine),
         functionBody([[3, i32]], emitHunk),
         functionBody([[19, i32]], findGaps),
         functionBody([[1, i32]], appendChange),
         functionBody([[17, i32]], solveGap),
         functionBody([[3, i32]], solveGaps),
+        functionBody([[1, i32]], writeUint),
+        functionBody([[17, i32]], patch),
       ]),
     ]);
     scanner = new WebAssembly.Module(Uint8Array.from(binary));
