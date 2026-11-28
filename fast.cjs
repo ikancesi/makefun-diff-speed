@@ -1,6 +1,6 @@
-import { openSync, fstatSync, readSync, closeSync, writeFileSync } from 'node:fs';
-import { createScanner } from './scan.js';
-import { editChanges, patchPlan } from './solve.js';
+const { openSync, fstatSync, readSync, closeSync, writeFileSync } = require('node:fs');
+const { createScanner } = require('./scan.cjs');
+const { changesFromGaps, patchPlan } = require('./engine.cjs');
 
 const MAX_LINES = 53000;
 const TABLE_BYTES = 65536 * 4;
@@ -15,7 +15,8 @@ const NEW_POS = OLD_POS + ARRAY_BYTES;
 const REPRESENTATIVES = NEW_POS + ARRAY_BYTES;
 const LENGTHS = REPRESENTATIVES + ARRAY_BYTES;
 const TABLE = LENGTHS + ARRAY_BYTES;
-const RAW = TABLE + TABLE_BYTES;
+const POTENTIAL = TABLE + TABLE_BYTES;
+const RAW = POTENTIAL + ARRAY_BYTES + 4;
 
 function whitespace(data, p) {
   while (data[p] === 32 || data[p] === 10 || data[p] === 13 || data[p] === 9) p++;
@@ -36,23 +37,20 @@ function quotedEnd(data, p, limit) {
   return -1;
 }
 
-function emitPatch(data, out, aOffsets, bOffsets, n, m, oldBare, newBare, changes) {
+function emitPatch(data, emitHunk, changeTable, out, aOffsets, bOffsets, n, m, oldBare, newBare, changes) {
+  if (changes.length * 4 > changeTable.length) return -1;
+  for (let i = 0; i < changes.length; i++) {
+    const c = changes[i];
+    const at = i * 4;
+    changeTable[at] = c.x;
+    changeTable[at + 1] = c.y;
+    changeTable[at + 2] = c.del;
+    changeTable[at + 3] = c.ins;
+  }
   const { firstLine, groups } = patchPlan(n, m, changes);
   if (data.length - out < firstLine.length + 2) return -1;
   data[out++] = 34;
   out += data.write(firstLine.replace('\n', '\\n'), out, 'ascii');
-
-  function line(offsets, i, op, bare) {
-    const start = offsets[i], end = offsets[i + 1];
-    data[out++] = op;
-    data.copyWithin(out, start, end);
-    out += end - start;
-    if (i === bare) {
-      data[out++] = 92; data[out++] = 110;
-      data[out++] = 37;
-      data[out++] = 92; data[out++] = 110;
-    }
-  }
 
   for (let h = 0; h + 1 < groups.length; h++) {
     const first = changes[groups[h]], last = changes[groups[h + 1] - 1];
@@ -64,14 +62,7 @@ function emitPatch(data, out, aOffsets, bOffsets, n, m, oldBare, newBare, change
       + (x1 - x0 + y1 - y0) + 96;
     if (data.length - out < capacity) return -1;
     out += data.write(`@ ${x0 + 1} ${x1 - x0} ${y0 + 1} ${y1 - y0}\\n`, out, 'ascii');
-    let x = x0;
-    for (let i = groups[h]; i < groups[h + 1]; i++) {
-      const c = changes[i];
-      for (; x < c.x; x++) line(aOffsets, x, 61, oldBare);
-      for (; x < c.x + c.del; x++) line(aOffsets, x, 45, oldBare);
-      for (let y = c.y; y < c.y + c.ins; y++) line(bOffsets, y, 43, newBare);
-    }
-    for (; x < x1; x++) line(aOffsets, x, 61, oldBare);
+    out = emitHunk(out, x0, x1, groups[h], groups[h + 1], TABLE, OLD_OFFSETS, NEW_OFFSETS, oldBare, newBare);
   }
   data[out++] = 34;
   return out;
@@ -79,9 +70,9 @@ function emitPatch(data, out, aOffsets, bOffsets, n, m, oldBare, newBare, change
 
 // Fast path for the kit's regular JSON layout. Unusual but valid JSON is
 // handled by the same exact solver through the standard parser.
-export function solveFile(inputPath, outputPath) {
+function solveFile(inputPath, outputPath) {
   const fd = openSync(inputPath, 'r');
-  let data, scan, end, output;
+  let data, scan, emitHunk, findGaps, end, output;
   try {
     const size = fstatSync(fd).size;
     if (size > 24 * 1024 * 1024) return false;
@@ -90,6 +81,8 @@ export function solveFile(inputPath, outputPath) {
     const capacity = Math.max(4096, size >>> 1);
     const scanner = createScanner(Math.ceil((output + capacity) / 65536));
     scan = scanner.scan;
+    emitHunk = scanner.emitHunk;
+    findGaps = scanner.findGaps;
     data = Buffer.from(scanner.memory.buffer);
     let read = 0;
     while (read < size) {
@@ -102,12 +95,12 @@ export function solveFile(inputPath, outputPath) {
   }
 
   const meta = new Int32Array(data.buffer, META, 2);
-  const oldPosition = new Int32Array(data.buffer, OLD_POS, MAX_LINES + 1);
-  const newPosition = new Int32Array(data.buffer, NEW_POS, MAX_LINES + 1);
   const oldOffsets = new Int32Array(data.buffer, OLD_OFFSETS, MAX_LINES + 1);
   const newOffsets = new Int32Array(data.buffer, NEW_OFFSETS, MAX_LINES + 1);
   const oldIDs = new Int32Array(data.buffer, OLD_IDS, MAX_LINES);
   const newIDs = new Int32Array(data.buffer, NEW_IDS, MAX_LINES);
+  // A case has no further dictionary lookups after interning.
+  const changeTable = new Int32Array(data.buffer, TABLE, TABLE_BYTES / 4);
   let p = whitespace(data, RAW);
   if (data[p++] !== 91) return false;
   p = whitespace(data, p);
@@ -130,8 +123,11 @@ export function solveFile(inputPath, outputPath) {
     if (m < 0 || !keyAt(data, meta[0], '}}')) return false;
     p = meta[0] + 2;
 
-    const changes = editChanges(oldIDs.subarray(0, n), newIDs.subarray(0, m), oldPosition, newPosition);
-    output = emitPatch(data, output, oldOffsets, newOffsets, n, m, oldBare, meta[1], changes);
+    const count = findGaps(OLD_IDS, NEW_IDS, n, m, NEW_POS, REPRESENTATIVES, LENGTHS, OLD_POS,
+      POTENTIAL, TABLE, TABLE_BYTES / 16);
+    if (count < 0) return false;
+    const changes = changesFromGaps(oldIDs, newIDs, changeTable, count);
+    output = emitPatch(data, emitHunk, changeTable, output, oldOffsets, newOffsets, n, m, oldBare, meta[1], changes);
     if (output < 0 || output === data.length) return false;
 
     p = whitespace(data, p);
@@ -146,3 +142,5 @@ export function solveFile(inputPath, outputPath) {
   writeFileSync(outputPath, data.subarray(firstByte, output));
   return true;
 }
+
+module.exports = { solveFile };
